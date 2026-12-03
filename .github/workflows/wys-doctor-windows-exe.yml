@@ -94,8 +94,26 @@ jobs:
           echo "Cloning branch: ${BRANCH}"
           git clone --recursive -b "${BRANCH}" "${WYS_DOCTOR_URL}" wysdoctor
 
-      - name: Set up Flutter
+      - name: Set up Flutter (China mirror)
+        id: flutter_mirror
+        continue-on-error: true
         uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version-file: wysdoctor/pubspec.yaml
+          cache: true
+
+      - name: Switch to official Flutter storage
+        if: steps.flutter_mirror.outcome == 'failure'
+        shell: bash
+        run: |
+          printf '%s\n' 'FLUTTER_STORAGE_BASE_URL=https://storage.googleapis.com' >> "$GITHUB_ENV"
+
+      - name: Set up Flutter (official fallback)
+        if: steps.flutter_mirror.outcome == 'failure'
+        uses: subosito/flutter-action@v2
+        env:
+          FLUTTER_STORAGE_BASE_URL: https://storage.googleapis.com
         with:
           channel: stable
           flutter-version-file: wysdoctor/pubspec.yaml
