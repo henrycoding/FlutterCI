@@ -8,6 +8,11 @@ on:
         required: true
         type: boolean
         default: true
+      use_jiagu:
+        description: '是否加固'
+        required: true
+        type: boolean
+        default: true
       flavor:
         description: "构建环境"
         required: true
@@ -36,7 +41,7 @@ jobs:
 ## 
       - name: List available Xcode versions
         run: |
-          ls -1 /Applications | grep -E '^Xcode.*\.app$' || true
+          printf '%s\n' /Applications/Xcode*.app
 
       - name: Select Xcode version
         uses: maxim-lobanov/setup-xcode@v1
@@ -55,9 +60,31 @@ jobs:
 
 # Clone Repo
       - name: Clone target repo
-        run: git clone --recursive "$MAINURL" -b ${{ github.event.inputs.branch }}
+        run: git clone --recursive --branch "$BUILD_BRANCH" "$MAINURL" ytj
         env:
           MAINURL: ${{ secrets.MAINURL }}
+          BUILD_BRANCH: ${{ inputs.branch }}
+
+      - name: Check iOS hardening configuration and install JMAppSigner
+        if: inputs.use_jiagu
+        working-directory: ytj
+        run: |
+          ruby -ryaml -e '
+            config = YAML.load_file("pubspec.yaml")
+            %w[jia_gu_username jia_gu_password jia_gu_phone_strategy jia_gu_api_url].each do |key|
+              abort "pubspec.yaml 缺少 #{key}" if config[key].to_s.strip.empty?
+            end
+          '
+          java -version
+          test -s builder/tools/encryptionTool.jar
+          dmg=builder/tools/JMAppSigner.dmg
+          echo "40c394c1711d30677a7208315ee24ca8bd0ab7bce7d050c5a4f1c64463e776aa  $dmg" | shasum -a 256 -c -
+          mount_path="$RUNNER_TEMP/jm-signer"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount_path" "$dmg"
+          trap 'hdiutil detach "$mount_path"' EXIT
+          sudo ditto "$mount_path/JMAppSigner.app" /Applications/JMAppSigner.app
+          codesign --verify --deep --strict /Applications/JMAppSigner.app
+          test -x /Applications/JMAppSigner.app/Contents/MacOS/JMReSign
 
 # 版本号自动+1
       - name: Bump build number & push
@@ -99,7 +126,7 @@ jobs:
           else
             sed -i "s/^version:.*/version: $VERSION_NAME+$NEW_BUILD_NUM/" pubspec.yaml
           fi
-          echo "NEW_BUILD_NUM=$NEW_BUILD_NUM" >> $GITHUB_ENV
+          echo "NEW_BUILD_NUM=$NEW_BUILD_NUM" >> "$GITHUB_ENV"
           
           git config user.name "${{ github.actor }}"
           git config user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
@@ -144,9 +171,10 @@ jobs:
       - name: Building IPA
         run: |
           cd ytj/ios
-          fastlane ios release_beta "flavor:$BUILD_FLAVOR" \
+          fastlane ios "$RELEASE_LANE" "flavor:$BUILD_FLAVOR" \
             "testflight_third_party_payment:$TESTFLIGHT_THIRD_PARTY_PAYMENT"
         env:
+          RELEASE_LANE: ${{ inputs.use_jiagu && 'release_beta_jiagu' || 'release_beta' }}
           BUILD_FLAVOR: ${{ inputs.flavor }}
           TESTFLIGHT_THIRD_PARTY_PAYMENT: ${{ inputs.testflight_third_party_payment }}
           FLUTTER_STORAGE_BASE_URL: https://storage.flutter-io.cn
@@ -156,13 +184,31 @@ jobs:
           APP_STORE_PRIVATE_KEY: ${{ secrets.AUTH_KEY_BASE64 }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
 
+      - name: Upload hardened IPA
+        if: inputs.use_jiagu
+        uses: actions/upload-artifact@v4
+        with:
+          name: tmsh-${{ inputs.flavor }}-jiagu-ipa
+          path: ytj/build/ios/jiagu/*_jiagu.ipa
+          if-no-files-found: error
+
+      - name: Upload matching dSYMs
+        if: inputs.use_jiagu
+        uses: actions/upload-artifact@v4
+        with:
+          name: tmsh-${{ inputs.flavor }}-jiagu-dsym
+          path: ytj/build/ios/jiagu/*_jiagu.dSYM.zip
+          if-no-files-found: error
+
 # 飞书机器人通知
       - name: Notify FeiShu
         if: always() && !cancelled()  # 排除取消状态
         run: |
           cd ytj/fastlane
-          fastlane notify_fei_shu flavor:${{ github.event.inputs.flavor }} branch:${{ github.event.inputs.branch }}
+          fastlane notify_fei_shu "flavor:$BUILD_FLAVOR" "branch:$BUILD_BRANCH"
         env:
+          BUILD_FLAVOR: ${{ inputs.flavor }}
+          BUILD_BRANCH: ${{ inputs.branch }}
           JOB_STATUS: ${{ job.status }}
           GITHUB_ACTOR: ${{ github.actor }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
