@@ -303,16 +303,48 @@ jobs:
         run: |
           set -u
           tool_jar="${BUGLY_SYMBOL_TOOL_JAR:-}"
+          print_sanitized_bugly_log() {
+            local log_file="$1"
+            if ! python3 - "$log_file" <<'PY'
+          import re
+          import sys
+
+          log_file = sys.argv[1]
+          try:
+              text = open(log_file, encoding="utf-8", errors="replace").read()
+          except OSError:
+              print("[Bugly] 原始日志无法读取，已隐藏")
+              raise SystemExit(0)
+
+          cos_secret_info = re.compile(r'''(?i)["']?cos_secret_info["']?\s*[:=]''')
+          secret_value = re.compile(
+              r'''(?i)((?<![A-Za-z0-9_])["']?(?:secret_id|secret_key|token|session_token|security_token)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^,\s}\]]+)'''
+          )
+
+          for line in text.splitlines():
+              if cos_secret_info.search(line):
+                  print("[Bugly] cos_secret_info=[REDACTED]")
+              else:
+                  print(secret_value.sub(r"\1[REDACTED]", line))
+          PY
+            then
+              echo "[Bugly] 日志脱敏失败，原始输出已隐藏"
+            fi
+          }
+
           upload_android_symbols() {
             local product="$1"
-            local app_id="$2"
-            local app_key="$3"
-            local bundle_id="$4"
+            local log_label="$2"
+            local app_id="$3"
+            local app_key="$4"
+            local bundle_id="$5"
             if [[ -z "$tool_jar" || -z "$app_id" || -z "$app_key" || -z "$bundle_id" || -z "$ANDROID_MAPPING_FILE" ]]; then
               echo "::warning::${product} Bugly 符号上传缺少 App ID、App Key 或 mapping.txt"
               return
             fi
-            if ! java -jar "$tool_jar" \
+            local log_file="$RUNNER_TEMP/bugly-${log_label}.log"
+            local upload_status=0
+            if java -jar "$tool_jar" \
               -appid "$app_id" \
               -appkey "$app_key" \
               -bundleid "$bundle_id" \
@@ -320,7 +352,14 @@ jobs:
               -buildNo "$ANDROID_SYMBOL_BUILD_NO" \
               -platform Android \
               -inputSymbol "$ANDROID_SYMBOL_DIR" \
-              -inputMapping "$ANDROID_MAPPING_FILE"; then
+              -inputMapping "$ANDROID_MAPPING_FILE" >"$log_file" 2>&1; then
+              upload_status=0
+            else
+              upload_status=$?
+            fi
+            print_sanitized_bugly_log "$log_file"
+            rm -f "$log_file"
+            if [[ "$upload_status" -ne 0 ]]; then
               echo "::warning::${product} Bugly 符号上传失败，继续发布流程"
             fi
           }
@@ -331,8 +370,8 @@ jobs:
           if [[ -z "$android_bundle_id" ]]; then
             echo "::warning::无法读取 Android applicationId，跳过 Android Bugly 符号上传"
           else
-            upload_android_symbols "手机 Android" "$phone_android_app_id" "$BUGLY_PHONE_ANDROID_APP_KEY" "$android_bundle_id"
-            upload_android_symbols "手表 Android" "$watch_android_app_id" "$BUGLY_WATCH_ANDROID_APP_KEY" "$android_bundle_id"
+            upload_android_symbols "手机 Android" "android-phone" "$phone_android_app_id" "$BUGLY_PHONE_ANDROID_APP_KEY" "$android_bundle_id"
+            upload_android_symbols "手表 Android" "android-watch" "$watch_android_app_id" "$BUGLY_WATCH_ANDROID_APP_KEY" "$android_bundle_id"
           fi
           exit 0
 

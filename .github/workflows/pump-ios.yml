@@ -274,9 +274,12 @@ jobs:
           set -euo pipefail
           archive="$RUNNER_TEMP/buglyqq-upload-symbol-v3.3.5.zip"
           tool_dir="$RUNNER_TEMP/buglyqq-upload-symbol-v3.3.5"
-          curl --fail --location --silent --show-error --referer https://bugly.qq.com/v2/downloads \
+          curl --fail --location --silent --show-error \
+            --user-agent 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0 Safari/537.36' \
+            --referer https://bugly.qq.com/v2/downloads \
             'https://bugly.qq.com/v2/sdk?id=d796e9d7-0423-422f-9eb9-63b6e16ef4f9' -o "$archive"
           echo '22b202561dd48512930a2f7c1648a5eefbebb29e820e0b3ea3a3e612923a6efd  '"$archive" | shasum -a 256 -c -
+          unzip -t "$archive"
           mkdir -p "$tool_dir"
           unzip -q "$archive" -d "$tool_dir"
           echo "BUGLY_SYMBOL_TOOL_JAR=$tool_dir/buglyqq-upload-symbol-v3.3.5/buglyqq-upload-symbol.jar" >> "$GITHUB_ENV"
@@ -290,19 +293,57 @@ jobs:
         run: |
           set -u
           tool_jar="${BUGLY_SYMBOL_TOOL_JAR:-}"
+          print_sanitized_bugly_log() {
+            local log_file="$1"
+            if ! python3 - "$log_file" <<'PY'
+          import re
+          import sys
+
+          log_file = sys.argv[1]
+          try:
+              text = open(log_file, encoding="utf-8", errors="replace").read()
+          except OSError:
+              print("[Bugly] 原始日志无法读取，已隐藏")
+              raise SystemExit(0)
+
+          cos_secret_info = re.compile(r'''(?i)["']?cos_secret_info["']?\s*[:=]''')
+          secret_value = re.compile(
+              r'''(?i)((?<![A-Za-z0-9_])["']?(?:secret_id|secret_key|token|session_token|security_token)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^,\s}\]]+)'''
+          )
+
+          for line in text.splitlines():
+              if cos_secret_info.search(line):
+                  print("[Bugly] cos_secret_info=[REDACTED]")
+              else:
+                  print(secret_value.sub(r"\1[REDACTED]", line))
+          PY
+            then
+              echo "[Bugly] 日志脱敏失败，原始输出已隐藏"
+            fi
+          }
+
           ios_app_id=$(sed -nE 's/.*iOSAppId:[[:space:]]*"([^"]+)".*/\1/p' lib/app.dart | head -n 1)
           ios_bundle_id=$(grep -E 'PRODUCT_BUNDLE_IDENTIFIER[[:space:]]*=' ios/Runner.xcodeproj/project.pbxproj | grep -v 'RunnerTests' | sed -nE 's/.*PRODUCT_BUNDLE_IDENTIFIER[[:space:]]*=[[:space:]]*([^;]+);.*/\1/p' | head -n 1 | tr -d '[:space:]')
           if [[ -z "$tool_jar" || -z "$ios_app_id" || -z "$ios_bundle_id" || -z "$BUGLY_IOS_APP_KEY" || -z "$IOS_BUGLY_SYMBOL_DIR" ]]; then
             echo "::warning::iOS Bugly 符号上传缺少 App ID、App Key 或 dSYM"
             exit 0
           fi
-          if ! java -jar "$tool_jar" \
+          log_file="$RUNNER_TEMP/bugly-ios.log"
+          upload_status=0
+          if java -jar "$tool_jar" \
             -appid "$ios_app_id" \
             -appkey "$BUGLY_IOS_APP_KEY" \
             -bundleid "$ios_bundle_id" \
             -version "$IOS_SYMBOL_VERSION" \
             -platform IOS \
-            -inputSymbol "$IOS_BUGLY_SYMBOL_DIR"; then
+            -inputSymbol "$IOS_BUGLY_SYMBOL_DIR" >"$log_file" 2>&1; then
+            upload_status=0
+          else
+            upload_status=$?
+          fi
+          print_sanitized_bugly_log "$log_file"
+          rm -f "$log_file"
+          if [[ "$upload_status" -ne 0 ]]; then
             echo "::warning::iOS Bugly 符号上传失败，继续发布流程"
           fi
 
