@@ -13,6 +13,11 @@ on:
         required: true
         type: boolean
         default: true
+      upload_symbols:
+        description: "是否上传 Bugly 符号文件"
+        required: true
+        type: boolean
+        default: true
       external_testing:
         description: "是否自动分发到外部测试"
         required: true
@@ -174,6 +179,140 @@ jobs:
           cp "$source_ipa" "$packaged_ipa"
           echo "IPA_NAME=${ipa_name}" >> "$GITHUB_ENV"
           echo "PACKAGED_IPA_PATH=${packaged_ipa}" >> "$GITHUB_ENV"
+
+      - name: Prepare iOS Bugly symbols
+        working-directory: pump
+        run: |
+          set -u
+          artifact_dir="${GITHUB_WORKSPACE}/${IPA_NAME%.ipa}-symbols"
+          flutter_symbols_dir="${artifact_dir}/flutter-symbols"
+          bugly_symbol_dir="$RUNNER_TEMP/bugly-ios-dsym"
+          mkdir -p "$artifact_dir" "$flutter_symbols_dir" "$bugly_symbol_dir"
+          bugly_input_dir=""
+
+          if [[ "${{ github.event.inputs.use_jiagu }}" == "true" ]]; then
+            if [[ -s "${FINAL_DSYM_PATH:-}" ]] && ditto -x -k "$FINAL_DSYM_PATH" "$bugly_symbol_dir"; then
+              dsym_source=$(find "$bugly_symbol_dir" -type d -name '*.dSYM' -print -quit)
+              if [[ -n "$dsym_source" ]]; then
+                bugly_input_dir=$(dirname "$dsym_source")
+                if ! cp "$FINAL_DSYM_PATH" "$artifact_dir/$(basename "$FINAL_DSYM_PATH")"; then
+                  echo "::warning::复制加固后的 dSYM 失败，跳过 iOS Bugly 符号上传"
+                  bugly_input_dir=""
+                fi
+              else
+                echo "::warning::加固 dSYM 压缩包中未找到 dSYM，跳过 iOS Bugly 符号上传"
+              fi
+            else
+              echo "::warning::未找到或无法解压加固后的 dSYM，继续 iOS 发布"
+            fi
+          else
+            archive_path=$(find "$BUILD_REPO_DIR" -type d -name '*.xcarchive' \
+              -not -path '*/Pods/*' -not -path '*/DerivedData/*' -print | sort | tail -n 1)
+            dsym_source="${archive_path:+$archive_path/dSYMs}"
+            if [[ -n "$archive_path" && -d "$dsym_source" ]]; then
+              bugly_input_dir="$dsym_source"
+              if ! ditto "$dsym_source" "$bugly_symbol_dir/dSYMs"; then
+                echo "::warning::复制 xcarchive dSYM 失败，跳过 iOS Bugly 符号上传"
+                bugly_input_dir=""
+              fi
+              if ! ditto -c -k --sequesterRsrc --keepParent "$dsym_source" \
+                "$artifact_dir/${IPA_NAME%.ipa}.dSYM.zip"; then
+                echo "::warning::归档 iOS dSYM 失败，继续 iOS 发布"
+              fi
+            else
+              echo "::warning::未找到 xcarchive dSYM，继续 iOS 发布"
+            fi
+          fi
+
+          find . -type f -name 'app.*.symbols' -print | while IFS= read -r symbol_file; do
+            cp "$symbol_file" "$flutter_symbols_dir/$(basename "$symbol_file")"
+          done
+
+          phone_android_app_id=$(sed -nE 's/.*androidAppId:[[:space:]]*"([^"]+)".*/\1/p' lib/app.dart | head -n 1)
+          watch_android_app_id=$(sed -nE 's/.*androidAppId:[[:space:]]*"([^"]+)".*/\1/p' packages/pump_watch/lib/app.dart | head -n 1)
+          ios_app_id=$(sed -nE 's/.*iOSAppId:[[:space:]]*"([^"]+)".*/\1/p' lib/app.dart | head -n 1)
+          watch_ios_app_id=$(sed -nE 's/.*iOSAppId:[[:space:]]*"([^"]+)".*/\1/p' packages/pump_watch/lib/app.dart | head -n 1)
+          ios_bundle_id=$(grep -E 'PRODUCT_BUNDLE_IDENTIFIER[[:space:]]*=' ios/Runner.xcodeproj/project.pbxproj | grep -v 'RunnerTests' | sed -nE 's/.*PRODUCT_BUNDLE_IDENTIFIER[[:space:]]*=[[:space:]]*([^;]+);.*/\1/p' | head -n 1 | tr -d '[:space:]')
+          if [[ -z "$ios_bundle_id" || -z "$phone_android_app_id" || -z "$watch_android_app_id" || -z "$ios_app_id" || -z "$watch_ios_app_id" ]]; then
+            echo "::warning::无法完整读取 pump Bugly App ID，跳过缺失 ID 对应的上传"
+          fi
+          if [[ -n "$ios_app_id" && -n "$watch_ios_app_id" && "$ios_app_id" != "$watch_ios_app_id" ]]; then
+            echo "::warning::手机与手表 Flutter 的 iOS Bugly App ID 不一致"
+          fi
+
+          version_raw=$(ruby -ryaml -e 'puts YAML.load_file("pubspec.yaml").fetch("version")' 2>/dev/null || echo "unknown+unknown")
+          version_name="${version_raw%%+*}"
+          build_no="${version_raw#*+}"
+          git_commit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+          ruby -rjson -rdigest -rpathname -e '
+            artifact_dir, version, build_no, git_commit, ios_bundle_id, phone_android_app_id, watch_android_app_id, ios_app_id = ARGV
+            files_sha256 = Dir.glob(File.join(artifact_dir, "**", "*"), File::FNM_DOTMATCH).select { |path| File.file?(path) && File.basename(path) != "manifest.json" }.to_h do |path|
+              relative_path = Pathname.new(path).relative_path_from(Pathname.new(artifact_dir)).to_s
+              [relative_path, Digest::SHA256.file(path).hexdigest]
+            end
+            puts JSON.pretty_generate({
+              platform: "IOS",
+              bundleId: ios_bundle_id,
+              version: version,
+              buildNo: build_no,
+              gitCommit: git_commit,
+              phoneAndroidAppId: phone_android_app_id,
+              watchAndroidAppId: watch_android_app_id,
+              iosAppId: ios_app_id,
+              filesSha256: files_sha256
+            })
+          ' "$artifact_dir" "$version_name" "$build_no" "$git_commit" "$ios_bundle_id" "$phone_android_app_id" "$watch_android_app_id" "$ios_app_id" > "$artifact_dir/manifest.json"
+
+          echo "IOS_BUGLY_SYMBOL_DIR=$bugly_input_dir" >> "$GITHUB_ENV"
+          echo "IOS_SYMBOL_ARTIFACT_DIR=$artifact_dir" >> "$GITHUB_ENV"
+          echo "IOS_SYMBOL_VERSION=$version_name" >> "$GITHUB_ENV"
+
+      - name: Download Bugly symbol tool
+        if: ${{ github.event.inputs.upload_symbols == 'true' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/buglyqq-upload-symbol-v3.3.5.zip"
+          tool_dir="$RUNNER_TEMP/buglyqq-upload-symbol-v3.3.5"
+          curl --fail --location --silent --show-error --referer https://bugly.qq.com/v2/downloads \
+            'https://bugly.qq.com/v2/sdk?id=d796e9d7-0423-422f-9eb9-63b6e16ef4f9' -o "$archive"
+          echo '22b202561dd48512930a2f7c1648a5eefbebb29e820e0b3ea3a3e612923a6efd  '"$archive" | shasum -a 256 -c -
+          mkdir -p "$tool_dir"
+          unzip -q "$archive" -d "$tool_dir"
+          echo "BUGLY_SYMBOL_TOOL_JAR=$tool_dir/buglyqq-upload-symbol-v3.3.5/buglyqq-upload-symbol.jar" >> "$GITHUB_ENV"
+
+      - name: Upload iOS Bugly symbols
+        if: ${{ github.event.inputs.upload_symbols == 'true' }}
+        continue-on-error: true
+        working-directory: pump
+        env:
+          BUGLY_IOS_APP_KEY: ${{ secrets.BUGLY_IOS_APP_KEY }}
+        run: |
+          set -u
+          tool_jar="${BUGLY_SYMBOL_TOOL_JAR:-}"
+          ios_app_id=$(sed -nE 's/.*iOSAppId:[[:space:]]*"([^"]+)".*/\1/p' lib/app.dart | head -n 1)
+          ios_bundle_id=$(grep -E 'PRODUCT_BUNDLE_IDENTIFIER[[:space:]]*=' ios/Runner.xcodeproj/project.pbxproj | grep -v 'RunnerTests' | sed -nE 's/.*PRODUCT_BUNDLE_IDENTIFIER[[:space:]]*=[[:space:]]*([^;]+);.*/\1/p' | head -n 1 | tr -d '[:space:]')
+          if [[ -z "$tool_jar" || -z "$ios_app_id" || -z "$ios_bundle_id" || -z "$BUGLY_IOS_APP_KEY" || -z "$IOS_BUGLY_SYMBOL_DIR" ]]; then
+            echo "::warning::iOS Bugly 符号上传缺少 App ID、App Key 或 dSYM"
+            exit 0
+          fi
+          if ! java -jar "$tool_jar" \
+            -appid "$ios_app_id" \
+            -appkey "$BUGLY_IOS_APP_KEY" \
+            -bundleid "$ios_bundle_id" \
+            -version "$IOS_SYMBOL_VERSION" \
+            -platform IOS \
+            -inputSymbol "$IOS_BUGLY_SYMBOL_DIR"; then
+            echo "::warning::iOS Bugly 符号上传失败，继续发布流程"
+          fi
+
+      - name: Upload iOS symbols artifact
+        if: ${{ always() && !cancelled() && env.IOS_SYMBOL_ARTIFACT_DIR != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.IPA_NAME }}-symbols
+          path: ${{ env.IOS_SYMBOL_ARTIFACT_DIR }}
+          if-no-files-found: warn
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4

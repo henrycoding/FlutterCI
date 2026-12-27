@@ -13,6 +13,11 @@ on:
         required: true
         type: boolean
         default: true
+      upload_symbols:
+        description: "是否上传 Bugly 符号文件"
+        required: true
+        type: boolean
+        default: true
       flavor:
         description: "构建环境"
         required: true
@@ -142,8 +147,13 @@ jobs:
           test -f "$FINAL_APK_PATH"
           zipalign -c -v 4 "$FINAL_APK_PATH"
           apksigner verify --verbose --print-certs "$FINAL_APK_PATH"
+          expected_package=$(sed -nE 's/^[[:space:]]*applicationId[[:space:]]+"([^"]+)".*/\1/p' pump/android/app/build.gradle | head -n 1)
+          if [ -z "$expected_package" ]; then
+            echo "Android applicationId is missing"
+            exit 1
+          fi
           package_name=$(aapt dump badging "$FINAL_APK_PATH" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
-          if [ "$package_name" != "com.hengyue.ytj.pump" ]; then
+          if [ "$package_name" != "$expected_package" ]; then
             echo "Unexpected Android package: ${package_name}"
             exit 1
           fi
@@ -167,6 +177,170 @@ jobs:
           echo "OSS_DOWNLOAD_URL=${download_url}" >> "$GITHUB_ENV"
         env:
           FLAVOR: ${{ github.event.inputs.flavor }}
+
+      - name: Prepare Android Bugly symbols
+        working-directory: pump
+        run: |
+          set -u
+          artifact_dir="${GITHUB_WORKSPACE}/${APK_NAME%.apk}-symbols"
+          native_dir="${artifact_dir}/native"
+          flutter_symbols_dir="${artifact_dir}/flutter-symbols"
+          mkdir -p "$native_dir" "$flutter_symbols_dir"
+
+          mapping_file=""
+          for candidate in \
+            "android/app/mapping.txt" \
+            "android/app/build/outputs/mapping/release/mapping.txt" \
+            "android/app/build/outputs/mapping/debug/mapping.txt"; do
+            if [[ -s "$candidate" ]]; then
+              mapping_file="$candidate"
+              break
+            fi
+          done
+          if [[ -n "$mapping_file" ]]; then
+            if ! cp "$mapping_file" "$artifact_dir/mapping.txt"; then
+              echo "::warning::复制 Android mapping.txt 失败，跳过 Bugly Java 符号上传"
+              mapping_file=""
+            fi
+          else
+            echo "::warning::未找到 Android mapping.txt，Bugly Java 堆栈无法还原"
+          fi
+
+          native_count=0
+          while IFS= read -r -d '' so_file; do
+            if ! file "$so_file" | grep -q 'not stripped'; then
+              continue
+            fi
+            relative_path="${so_file#build/}"
+            destination="${native_dir}/${relative_path}"
+            mkdir -p "$(dirname "$destination")"
+            if cp "$so_file" "$destination"; then
+              native_count=$((native_count + 1))
+            else
+              echo "::warning::复制 Android Native 符号失败：${so_file}"
+            fi
+          done < <(find build -type f -name '*.so' -print0 2>/dev/null)
+          if [[ "$native_count" -eq 0 ]]; then
+            echo "::warning::未找到未剥离的 Android Native .so，跳过 Native 符号上传"
+          fi
+
+          find . -type f -name 'app.*.symbols' -print | while IFS= read -r symbol_file; do
+            cp "$symbol_file" "$flutter_symbols_dir/$(basename "$symbol_file")"
+          done
+
+          phone_android_app_id=$(sed -nE 's/.*androidAppId:[[:space:]]*"([^"]+)".*/\1/p' lib/app.dart | head -n 1)
+          watch_android_app_id=$(sed -nE 's/.*androidAppId:[[:space:]]*"([^"]+)".*/\1/p' packages/pump_watch/lib/app.dart | head -n 1)
+          watch_native_app_id=$(sed -nE 's/.*CrashReport\.initCrashReport\([^,]+,[[:space:]]*"([^"]+)".*/\1/p' android/watch/src/main/kotlin/com/example/launcher/WatchRuntime.kt | head -n 1)
+          ios_app_id=$(sed -nE 's/.*iOSAppId:[[:space:]]*"([^"]+)".*/\1/p' lib/app.dart | head -n 1)
+          watch_ios_app_id=$(sed -nE 's/.*iOSAppId:[[:space:]]*"([^"]+)".*/\1/p' packages/pump_watch/lib/app.dart | head -n 1)
+          android_bundle_id=$(sed -nE 's/^[[:space:]]*applicationId[[:space:]]+"([^"]+)".*/\1/p' android/app/build.gradle | head -n 1)
+          if [[ -z "$android_bundle_id" || -z "$phone_android_app_id" || -z "$watch_android_app_id" || -z "$watch_native_app_id" || -z "$ios_app_id" || -z "$watch_ios_app_id" ]]; then
+            echo "::warning::无法完整读取 pump Bugly App ID，跳过缺失 ID 对应的上传"
+          fi
+          if [[ -n "$watch_android_app_id" && -n "$watch_native_app_id" && "$watch_android_app_id" != "$watch_native_app_id" ]]; then
+            echo "::warning::手表 Flutter 与 WatchRuntime 的 Android Bugly App ID 不一致"
+          fi
+          if [[ -n "$ios_app_id" && -n "$watch_ios_app_id" && "$ios_app_id" != "$watch_ios_app_id" ]]; then
+            echo "::warning::手机与手表 Flutter 的 iOS Bugly App ID 不一致"
+          fi
+
+          version_raw=$(ruby -ryaml -e 'puts YAML.load_file("pubspec.yaml").fetch("version")' 2>/dev/null || echo "unknown+unknown")
+          version_name="${version_raw%%+*}"
+          build_no="${version_raw#*+}"
+          git_commit=$(git rev-parse HEAD 2>/dev/null || echo unknown)
+          ruby -rjson -rdigest -rpathname -e '
+            artifact_dir, version, build_no, git_commit, android_bundle_id, phone_android_app_id, watch_android_app_id, ios_app_id = ARGV
+            files_sha256 = Dir.glob(File.join(artifact_dir, "**", "*"), File::FNM_DOTMATCH).select { |path| File.file?(path) && File.basename(path) != "manifest.json" }.to_h do |path|
+              relative_path = Pathname.new(path).relative_path_from(Pathname.new(artifact_dir)).to_s
+              [relative_path, Digest::SHA256.file(path).hexdigest]
+            end
+            puts JSON.pretty_generate({
+              platform: "Android",
+              package: android_bundle_id,
+              version: version,
+              buildNo: build_no,
+              gitCommit: git_commit,
+              phoneAndroidAppId: phone_android_app_id,
+              watchAndroidAppId: watch_android_app_id,
+              iosAppId: ios_app_id,
+              filesSha256: files_sha256
+            })
+          ' "$artifact_dir" "$version_name" "$build_no" "$git_commit" "$android_bundle_id" "$phone_android_app_id" "$watch_android_app_id" "$ios_app_id" > "$artifact_dir/manifest.json"
+
+          if [[ -n "$mapping_file" ]]; then
+            echo "ANDROID_MAPPING_FILE=$artifact_dir/mapping.txt" >> "$GITHUB_ENV"
+          else
+            echo "ANDROID_MAPPING_FILE=" >> "$GITHUB_ENV"
+          fi
+          echo "ANDROID_SYMBOL_DIR=$native_dir" >> "$GITHUB_ENV"
+          echo "ANDROID_SYMBOL_ARTIFACT_DIR=$artifact_dir" >> "$GITHUB_ENV"
+          echo "ANDROID_SYMBOL_VERSION=$version_name" >> "$GITHUB_ENV"
+          echo "ANDROID_SYMBOL_BUILD_NO=$build_no" >> "$GITHUB_ENV"
+
+      - name: Download Bugly symbol tool
+        if: ${{ github.event.inputs.upload_symbols == 'true' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/buglyqq-upload-symbol-v3.3.5.zip"
+          tool_dir="$RUNNER_TEMP/buglyqq-upload-symbol-v3.3.5"
+          curl --fail --location --silent --show-error --referer https://bugly.qq.com/v2/downloads \
+            'https://bugly.qq.com/v2/sdk?id=d796e9d7-0423-422f-9eb9-63b6e16ef4f9' -o "$archive"
+          echo '22b202561dd48512930a2f7c1648a5eefbebb29e820e0b3ea3a3e612923a6efd  '"$archive" | shasum -a 256 -c -
+          mkdir -p "$tool_dir"
+          unzip -q "$archive" -d "$tool_dir"
+          echo "BUGLY_SYMBOL_TOOL_JAR=$tool_dir/buglyqq-upload-symbol-v3.3.5/buglyqq-upload-symbol.jar" >> "$GITHUB_ENV"
+
+      - name: Upload Android Bugly symbols
+        if: ${{ github.event.inputs.upload_symbols == 'true' }}
+        continue-on-error: true
+        working-directory: pump
+        env:
+          BUGLY_PHONE_ANDROID_APP_KEY: ${{ secrets.BUGLY_PHONE_ANDROID_APP_KEY }}
+          BUGLY_WATCH_ANDROID_APP_KEY: ${{ secrets.BUGLY_WATCH_ANDROID_APP_KEY }}
+        run: |
+          set -u
+          tool_jar="${BUGLY_SYMBOL_TOOL_JAR:-}"
+          upload_android_symbols() {
+            local product="$1"
+            local app_id="$2"
+            local app_key="$3"
+            local bundle_id="$4"
+            if [[ -z "$tool_jar" || -z "$app_id" || -z "$app_key" || -z "$bundle_id" || -z "$ANDROID_MAPPING_FILE" ]]; then
+              echo "::warning::${product} Bugly 符号上传缺少 App ID、App Key 或 mapping.txt"
+              return
+            fi
+            if ! java -jar "$tool_jar" \
+              -appid "$app_id" \
+              -appkey "$app_key" \
+              -bundleid "$bundle_id" \
+              -version "$ANDROID_SYMBOL_VERSION" \
+              -buildNo "$ANDROID_SYMBOL_BUILD_NO" \
+              -platform Android \
+              -inputSymbol "$ANDROID_SYMBOL_DIR" \
+              -inputMapping "$ANDROID_MAPPING_FILE"; then
+              echo "::warning::${product} Bugly 符号上传失败，继续发布流程"
+            fi
+          }
+
+          phone_android_app_id=$(sed -nE 's/.*androidAppId:[[:space:]]*"([^"]+)".*/\1/p' lib/app.dart | head -n 1)
+          watch_android_app_id=$(sed -nE 's/.*androidAppId:[[:space:]]*"([^"]+)".*/\1/p' packages/pump_watch/lib/app.dart | head -n 1)
+          android_bundle_id=$(sed -nE 's/^[[:space:]]*applicationId[[:space:]]+"([^"]+)".*/\1/p' android/app/build.gradle | head -n 1)
+          if [[ -z "$android_bundle_id" ]]; then
+            echo "::warning::无法读取 Android applicationId，跳过 Android Bugly 符号上传"
+          else
+            upload_android_symbols "手机 Android" "$phone_android_app_id" "$BUGLY_PHONE_ANDROID_APP_KEY" "$android_bundle_id"
+            upload_android_symbols "手表 Android" "$watch_android_app_id" "$BUGLY_WATCH_ANDROID_APP_KEY" "$android_bundle_id"
+          fi
+          exit 0
+
+      - name: Upload Android symbols artifact
+        if: ${{ always() && !cancelled() && env.ANDROID_SYMBOL_ARTIFACT_DIR != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APK_NAME }}-symbols
+          path: ${{ env.ANDROID_SYMBOL_ARTIFACT_DIR }}
+          if-no-files-found: warn
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

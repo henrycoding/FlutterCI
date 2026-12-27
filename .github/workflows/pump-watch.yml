@@ -1,4 +1,4 @@
-name: Android Build PUMP Watch
+name: 【已废弃】Android Build PUMP Watch
 
 on:
   workflow_dispatch:
@@ -38,6 +38,9 @@ jobs:
       FASTLANE_SKIP_UPDATE_CHECK: "true"
       FASTLANE_HIDE_CHANGELOG: "true"
     steps:
+      - name: Deprecated workflow notice
+        run: echo "::warning::pump-watch.yml 已废弃，手表构建已迁移到统一工程和有效工作流"
+
       - name: Setup SSH
         run: |
           mkdir -p "$HOME/.ssh"
