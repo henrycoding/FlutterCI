@@ -284,7 +284,9 @@ jobs:
           set -euo pipefail
           archive="$RUNNER_TEMP/buglyqq-upload-symbol-v3.3.5.zip"
           tool_dir="$RUNNER_TEMP/buglyqq-upload-symbol-v3.3.5"
-          curl --fail --location --silent --show-error --referer https://bugly.qq.com/v2/downloads \
+          curl --fail --location --silent --show-error \
+            --user-agent 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0 Safari/537.36' \
+            --referer https://bugly.qq.com/v2/downloads \
             'https://bugly.qq.com/v2/sdk?id=d796e9d7-0423-422f-9eb9-63b6e16ef4f9' -o "$archive"
           echo '22b202561dd48512930a2f7c1648a5eefbebb29e820e0b3ea3a3e612923a6efd  '"$archive" | shasum -a 256 -c -
           mkdir -p "$tool_dir"
